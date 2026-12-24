@@ -49,6 +49,17 @@ async function runTests() {
   const rBadTarget = await handleRequest(new Request("https://web.example/v1/web/clean-markdown?url=https://127.0.0.1/secret"));
   assert.equal(rBadTarget.status, 400);
 
+  // Bare URL without query params returns 402 for x402scan origin discovery, while paid call without url returns 400 before settle
+  for (const path of ["/v1/web/clean-markdown", "/v1/web/generate-llms-txt", "/v1/web/agent-readiness"]) {
+    const rBare402 = await handleRequest(new Request(`https://web.example${path}`));
+    assert.equal(rBare402.status, 402);
+    assert.ok(rBare402.headers.get("PAYMENT-REQUIRED"));
+  }
+  const rPaidMissingUrl = await handleRequest(
+    new Request("https://web.example/v1/web/clean-markdown", { headers: { "PAYMENT-SIGNATURE": b64Json({ sig: "mock" }) } })
+  );
+  assert.equal(rPaidMissingUrl.status, 400);
+
   // 3. Unpaid x402 REST returns 402 + PAYMENT-REQUIRED + canonical URL + Bazaar Draft 2020-12 schema
   const r402 = await handleRequest(
     new Request("https://web.example/v1/web/clean-markdown?url=https://docs.example.com/page")
