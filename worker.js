@@ -19,7 +19,7 @@ export const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 export const BASE_NETWORK = "eip155:8453";
 export const DEFAULT_FACILITATOR = "https://facilitator.payai.network";
 export const FALLBACK_FACILITATOR = "https://facilitator.ultravioletadao.xyz";
-export const VERSION = "0.1.1";
+export const VERSION = "0.1.2";
 const SERVER_DESCRIPTION = "Clean web-to-Markdown extractor, llms.txt generator & agent-readiness auditor (Remote MCP + x402).";
 
 const MAX_BODY_BYTES = 524_288; // 512 KB safety cap
@@ -114,6 +114,28 @@ export const BAZAAR_META = {
       },
     },
   },
+  repoLlmsSummary: {
+    priceAtomic: "4000", // $0.004 USDC
+    priceUsd: "0.004",
+    title: "GitHub Repository to llms.txt Quick Digest",
+    description:
+      "Fetches a public GitHub repository's README, metadata, and key markdown sections with prompt-injection stripping, synthesizing a compact llms.txt digest for coding agents ($0.004 Base USDC). Use this when onboarding a public GitHub repository into an LLM context window fast.",
+    input: { type: "http", method: "GET", queryParams: { repo: "modelcontextprotocol/servers" } },
+    requiredParams: ["repo"],
+    paramDocs: {
+      repo: { type: "string", description: "Public GitHub repository slug (owner/name) or https://github.com/owner/name URL" },
+    },
+    outputExample: {
+      paid: true,
+      result: {
+        repo: "modelcontextprotocol/servers",
+        default_branch: "main",
+        stars: 10000,
+        stripped_injections: 0,
+        llms_txt: "# modelcontextprotocol/servers\n\n> Reference MCP servers...\n",
+      },
+    },
+  },
 };
 
 const MCP_TOOLS = [
@@ -155,6 +177,16 @@ const MCP_TOOLS = [
       type: "object",
       properties: { url: { type: "string", description: "Public HTTPS origin or URL to audit" } },
       required: ["url"],
+    },
+  },
+  {
+    name: "generate_repo_llms_txt",
+    description: `PAID ($${BAZAAR_META.repoLlmsSummary.priceUsd} Base USDC via x402 v2): ${BAZAAR_META.repoLlmsSummary.description}`,
+    annotations: { readOnlyHint: true, openWorldHint: true },
+    inputSchema: {
+      type: "object",
+      properties: { repo: { type: "string", description: "Public GitHub repository slug (owner/name) or GitHub URL" } },
+      required: ["repo"],
     },
   },
 ];
@@ -748,6 +780,162 @@ async function runAuditAgentReadiness(targetUrl, fetchFn, opts = {}) {
   };
 }
 
+export function normalizeGitHubRepoSlug(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return null;
+  if (/^https?:\/\/github\.com\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      const parts = u.pathname.split("/").filter(Boolean);
+      if (parts.length < 2) return null;
+      s = `${parts[0]}/${parts[1].replace(/\.git$/i, "")}`;
+    } catch {
+      return null;
+    }
+  }
+  s = s.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "");
+  if (!/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(s)) return null;
+  if (s.includes("..")) return null;
+  return s;
+}
+
+export async function runRepoLlmsSummary(repoInput, fetchFn, opts = {}) {
+  const start = Date.now();
+  const slug = normalizeGitHubRepoSlug(repoInput);
+  if (!slug) throw new Error("INVALID_GITHUB_REPO: expected owner/name");
+  const [owner, repo] = slug.split("/");
+
+  const fetchRaw = async (pathUrl) => {
+    try {
+      const r = await safeFetchText(
+        pathUrl,
+        { method: "GET", headers: { "User-Agent": `x402-llm-web/${VERSION}`, Accept: "text/plain, application/vnd.github+json" } },
+        fetchFn,
+        opts
+      );
+      return r;
+    } catch {
+      return null;
+    }
+  };
+
+  const [apiResp, headReadme] = await Promise.all([
+    fetchRaw(`https://api.github.com/repos/${owner}/${repo}`),
+    fetchRaw(`https://raw.githubusercontent.com/${owner}/${repo}/HEAD/README.md`),
+  ]);
+
+  let repoMeta = null;
+  if (apiResp && apiResp.status === 200) {
+    try {
+      repoMeta = JSON.parse(apiResp.text);
+    } catch {
+      repoMeta = null;
+    }
+  }
+
+  let readmeText = headReadme && headReadme.status === 200 ? headReadme.text : null;
+  let readmeSource = readmeText ? `https://raw.githubusercontent.com/${owner}/${repo}/HEAD/README.md` : null;
+  if (!readmeText) {
+    const branches = [repoMeta?.default_branch, "main", "master"].filter((v, i, a) => v && a.indexOf(v) === i);
+    for (const br of branches) {
+      const r1 = await fetchRaw(`https://raw.githubusercontent.com/${owner}/${repo}/${br}/README.md`);
+      if (r1 && r1.status === 200) {
+        readmeText = r1.text;
+        readmeSource = r1.finalUrl;
+        break;
+      }
+      const r2 = await fetchRaw(`https://raw.githubusercontent.com/${owner}/${repo}/${br}/readme.md`);
+      if (r2 && r2.status === 200) {
+        readmeText = r2.text;
+        readmeSource = r2.finalUrl;
+        break;
+      }
+    }
+  }
+
+  if (!readmeText && !repoMeta) {
+    throw new Error(`REPO_NOT_FOUND_OR_UNAVAILABLE:${slug}`);
+  }
+
+  // Strip prompt-injection lines & invisible Unicode from README
+  let strippedInjections = 0;
+  const cleanLines = [];
+  const headings = [];
+  const links = [];
+  const seenLinks = new Set();
+  const rawLines = String(readmeText || "")
+    .replace(BIDI_ZERO_WIDTH_RE, "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .split(/\r?\n/);
+
+  for (const line of rawLines) {
+    if (INJECTION_LINE_PATTERNS.some((p) => p.re.test(line))) {
+      strippedInjections += 1;
+      cleanLines.push("[REDACTED_PROMPT_INJECTION_LINE]");
+      continue;
+    }
+    const hm = line.match(/^(#{1,3})\s+(.+)/);
+    if (hm && headings.length < 25) {
+      headings.push({ level: hm[1].length, text: hm[2].trim().slice(0, 120) });
+    }
+    for (const lm of line.matchAll(/\[([^\]]{2,80})\]\((https?:\/\/[^\s)]+)\)/g)) {
+      if (!seenLinks.has(lm[2]) && links.length < 20) {
+        seenLinks.add(lm[2]);
+        links.push({ label: lm[1].trim(), url: lm[2] });
+      }
+    }
+    cleanLines.push(line);
+  }
+
+  const description =
+    (repoMeta && typeof repoMeta.description === "string" && repoMeta.description.trim()) ||
+    cleanLines.find((l) => l.trim().length > 20 && !l.trim().startsWith("#") && !l.trim().startsWith("!["))?.trim().slice(0, 220) ||
+    `Public GitHub repository ${slug}.`;
+
+  const llmsLines = [
+    `# ${slug}`,
+    "",
+    `> ${description}`,
+    "",
+    `- Repository: https://github.com/${slug}`,
+    ...(repoMeta?.homepage ? [`- Homepage: ${repoMeta.homepage}`] : []),
+    ...(repoMeta?.language ? [`- Primary Language: ${repoMeta.language}`] : []),
+    ...(repoMeta?.license?.spdx_id ? [`- License: ${repoMeta.license.spdx_id}`] : []),
+    ...(typeof repoMeta?.stargazers_count === "number" ? [`- Stars: ${repoMeta.stargazers_count}`] : []),
+    ...(readmeSource ? [`- README Source: ${readmeSource}`] : []),
+  ];
+  if (headings.length > 0) {
+    llmsLines.push("", "## Key Sections");
+    for (const h of headings.slice(0, 15)) llmsLines.push(`- ${h.text}`);
+  }
+  if (links.length > 0) {
+    llmsLines.push("", "## Key Links");
+    for (const l of links.slice(0, 12)) llmsLines.push(`- [${l.label}](${l.url})`);
+  }
+  const excerpt = cleanLines.join("\n").trim().slice(0, 3200);
+  if (excerpt) {
+    llmsLines.push("", "## Sanitized README Excerpt", "", excerpt);
+  }
+
+  const llmsTxt = `${llmsLines.join("\n")}\n`;
+  return {
+    repo: slug,
+    repo_url: `https://github.com/${slug}`,
+    default_branch: repoMeta?.default_branch || "HEAD",
+    stars: typeof repoMeta?.stargazers_count === "number" ? repoMeta.stargazers_count : null,
+    language: repoMeta?.language || null,
+    license: repoMeta?.license?.spdx_id || null,
+    topics: Array.isArray(repoMeta?.topics) ? repoMeta.topics.slice(0, 10) : [],
+    metadata_source: repoMeta ? "github_api_and_raw" : "raw_readme_fallback",
+    headings_count: headings.length,
+    links_count: links.length,
+    stripped_injections: strippedInjections,
+    est_tokens: Math.ceil(llmsTxt.length / 4),
+    llms_txt: llmsTxt,
+    latency_ms: Date.now() - start,
+  };
+}
+
 function buildBazaarExtension(meta) {
   const queryProps = {};
   for (const [k, doc] of Object.entries(meta.paramDocs || {})) {
@@ -986,6 +1174,7 @@ function buildOpenApiSpec(origin) {
       "/v1/web/clean-markdown": makePaidGetOp("fetchCleanMarkdown", BAZAAR_META.cleanMarkdown),
       "/v1/web/generate-llms-txt": makePaidGetOp("generateLlmsTxt", BAZAAR_META.generateLlmsTxt),
       "/v1/web/agent-readiness": makePaidGetOp("auditAgentReadiness", BAZAAR_META.auditAgentReadiness),
+      "/v1/web/repo-llms-summary": makePaidGetOp("generateRepoLlmsTxt", BAZAAR_META.repoLlmsSummary),
     },
   };
 }
@@ -1008,6 +1197,7 @@ function buildAgentCard(origin) {
     description: SERVER_DESCRIPTION,
     url: origin,
     version: VERSION,
+    protocolVersion: "1.0.0",
     capabilities: { streaming: false, pushNotifications: false },
     defaultInputModes: ["application/json"],
     defaultOutputModes: ["application/json"],
@@ -1029,6 +1219,12 @@ function buildAgentCard(origin) {
         name: "Site AI Agent-Readiness Auditor",
         description: BAZAAR_META.auditAgentReadiness.description,
         tags: ["agent-readiness", "mcp", "openapi", "x402"],
+      },
+      {
+        id: "generate-repo-llms-txt",
+        name: "GitHub Repository to llms.txt Quick Digest",
+        description: BAZAAR_META.repoLlmsSummary.description,
+        tags: ["github", "llms.txt", "repo", "documentation", "x402"],
       },
     ],
   };
@@ -1080,15 +1276,22 @@ async function handleMcpPost(request, env, facilitatorUrl, fetchFn) {
       fetch_clean_markdown: BAZAAR_META.cleanMarkdown,
       generate_llms_txt: BAZAAR_META.generateLlmsTxt,
       audit_agent_readiness: BAZAAR_META.auditAgentReadiness,
+      generate_repo_llms_txt: BAZAAR_META.repoLlmsSummary,
     };
     const meta = metaMap[toolName];
     if (!meta) {
       return jsonResponse({ jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${toolName}` } }, 404);
     }
 
-    const urlCheck = isSafePublicHttpsUrl(args.url, opts);
-    if (!urlCheck.ok) {
-      return jsonResponse({ jsonrpc: "2.0", id, error: { code: -32602, message: `Invalid or unsafe target url: ${urlCheck.reason}` } }, 400);
+    if (toolName === "generate_repo_llms_txt") {
+      if (!normalizeGitHubRepoSlug(args.repo)) {
+        return jsonResponse({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid repo parameter: expected owner/name or GitHub URL" } }, 400);
+      }
+    } else {
+      const urlCheck = isSafePublicHttpsUrl(args.url, opts);
+      if (!urlCheck.ok) {
+        return jsonResponse({ jsonrpc: "2.0", id, error: { code: -32602, message: `Invalid or unsafe target url: ${urlCheck.reason}` } }, 400);
+      }
     }
 
     const paymentInput =
@@ -1115,7 +1318,9 @@ async function handleMcpPost(request, env, facilitatorUrl, fetchFn) {
           ? await runCleanMarkdown(args.url, fetchFn, opts)
           : toolName === "generate_llms_txt"
             ? await runGenerateLlmsTxt(args.url, fetchFn, opts)
-            : await runAuditAgentReadiness(args.url, fetchFn, opts);
+            : toolName === "generate_repo_llms_txt"
+              ? await runRepoLlmsSummary(args.repo, fetchFn, opts)
+              : await runAuditAgentReadiness(args.url, fetchFn, opts);
       const paymentResponseMeta = { success: true, network: BASE_NETWORK, settlement: settlement.detail };
       return jsonResponse(
         {
@@ -1168,6 +1373,7 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
       `- Remote MCP (Streamable HTTP): ${url.origin}/mcp`,
       `- Free robots.txt & llms.txt Inspector: ${url.origin}/v1/web/robots-llms?url=https://example.com`,
       `- Paid Clean Markdown Extractor ($0.005 USDC): ${url.origin}/v1/web/clean-markdown?url=https://example.com`,
+      `- Paid GitHub Repo-to-llms.txt Quick Digest ($0.004 USDC): ${url.origin}/v1/web/repo-llms-summary?repo=modelcontextprotocol/servers`,
       `- Paid llms.txt Generator ($0.015 USDC): ${url.origin}/v1/web/generate-llms-txt?url=https://example.com`,
       `- Paid Agent-Readiness Auditor ($0.025 USDC): ${url.origin}/v1/web/agent-readiness?url=https://example.com`,
       `- Discovery Manifest: ${url.origin}/.well-known/x402.json`,
@@ -1186,6 +1392,7 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
         `${url.origin}/v1/web/clean-markdown`,
         `${url.origin}/v1/web/generate-llms-txt`,
         `${url.origin}/v1/web/agent-readiness`,
+        `${url.origin}/v1/web/repo-llms-summary`,
       ],
       instructions: `x402 v2 Base Mainnet (${BASE_NETWORK}) USDC clean web-to-Markdown extractor, llms.txt generator & agent-readiness auditor. Send GET requests to any resource above to receive HTTP 402 with PAYMENT-REQUIRED, inspect ${url.origin}/openapi.json, or connect via Streamable HTTP MCP at ${url.origin}/mcp.`,
     });
@@ -1228,6 +1435,7 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
       endpoints: [
         { method: "GET", path: "/v1/web/robots-llms", query: { url: "https://..." }, price_usdc: "0", description: "Free robots.txt AI crawler & llms.txt inspector." },
         { method: "GET", path: "/v1/web/clean-markdown", query: { url: "https://..." }, price_usdc: BAZAAR_META.cleanMarkdown.priceUsd, description: BAZAAR_META.cleanMarkdown.description },
+        { method: "GET", path: "/v1/web/repo-llms-summary", query: { repo: "owner/name" }, price_usdc: BAZAAR_META.repoLlmsSummary.priceUsd, description: BAZAAR_META.repoLlmsSummary.description },
         { method: "GET", path: "/v1/web/generate-llms-txt", query: { url: "https://..." }, price_usdc: BAZAAR_META.generateLlmsTxt.priceUsd, description: BAZAAR_META.generateLlmsTxt.description },
         { method: "GET", path: "/v1/web/agent-readiness", query: { url: "https://..." }, price_usdc: BAZAAR_META.auditAgentReadiness.priceUsd, description: BAZAAR_META.auditAgentReadiness.description },
         { method: "POST", path: "/mcp", description: "Streamable HTTP MCP server (free tools/list + x402-gated paid tools/call)." },
@@ -1256,6 +1464,37 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
       return jsonResponse(await runInspectRobotsLlms(targetUrl, fetchFn, opts));
     } catch (err) {
       return jsonResponse({ error: String(err) }, 502);
+    }
+  }
+
+  if (url.pathname === "/v1/web/repo-llms-summary" && request.method === "GET") {
+    const repoParam = url.searchParams.get("repo");
+    const canonicalResourceUrl = `${url.origin}${url.pathname}`;
+    const paymentHeader = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
+
+    if (!paymentHeader) {
+      if (repoParam !== null && repoParam !== "" && !normalizeGitHubRepoSlug(repoParam)) {
+        return jsonResponse({ error: "Invalid repo parameter: expected owner/name or https://github.com/owner/name" }, 400);
+      }
+      return paymentRequiredResponse(canonicalResourceUrl, BAZAAR_META.repoLlmsSummary);
+    }
+
+    if (!normalizeGitHubRepoSlug(repoParam)) {
+      return jsonResponse({ error: "Invalid repo parameter: expected owner/name or https://github.com/owner/name" }, 400);
+    }
+
+    const settlement = await verifyAndSettle(paymentHeader, canonicalResourceUrl, BAZAAR_META.repoLlmsSummary, facilitatorUrl, fetchFn, fallbackUrl);
+    if (!settlement.ok) {
+      return jsonResponse({ error: "Invalid or unsettled x402 payment", detail: settlement.detail }, 402);
+    }
+
+    try {
+      const result = await runRepoLlmsSummary(repoParam, fetchFn, opts);
+      return jsonResponse({ paid: true, result }, 200, {
+        "PAYMENT-RESPONSE": encodeBase64Json({ success: true, network: BASE_NETWORK, settlement: settlement.detail }),
+      });
+    } catch (err) {
+      return jsonResponse({ error: `Upstream GitHub repo fetch failed: ${String(err)}` }, 502);
     }
   }
 
